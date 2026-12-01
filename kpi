@@ -1,0 +1,196 @@
+import urllib.request
+import json
+import sqlite3
+import csv
+import time
+from datetime import datetime, timezone
+
+DB_PATH = "escc_kpis.db"
+CSV_SUMMARY_PATH = "escc_daily_kpis.csv"
+
+# East Sussex County Council bounding box (covers Eastbourne, Lewes, Wealden, Rother, Hastings)
+ESCC_BBOX = {
+    "ymin": 50.7300,
+    "ymax": 51.1500,
+    "xmin": -0.0800,
+    "xmax": 0.8800,
+}
+
+# Operators active across East Sussex LTA corridors (excludes Brighton-only city routes)
+ESCC_OPERATORS = {
+    "Stagecoach South East",
+    "Brighton & Hove",
+    "Compass Travel",
+    "Cuckmere Buses",
+    "Metrobus",
+    "Renown Coaches",
+    "Seaford & District",
+    "Eastbourne Sightseeing",
+}
+
+def init_db():
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS vehicle_pings (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            captured_date TEXT,
+            captured_hour INTEGER,
+            recorded_at TEXT,
+            operator_name TEXT,
+            line_name TEXT,
+            destination TEXT,
+            fleet_no TEXT,
+            reg TEXT,
+            block_ref TEXT,
+            journey_ref TEXT,
+            lat REAL,
+            lon REAL,
+            delay_secs INTEGER,
+            doc14_status TEXT,
+            UNIQUE(fleet_no, recorded_at)
+        )
+    """)
+    conn.commit()
+    return conn
+
+def classify_doc14(delay_secs):
+    if delay_secs is None:
+        return "UNSCHEDULED"
+    if delay_secs < -59:
+        return "EARLY"          # Non-compliant (>59s early)
+    if delay_secs <= 359:
+        return "COMPLIANT"      # Statutory Doc 14 window (-59s to +5m59s)
+    if delay_secs <= 600:
+        return "LATE"           # Non-compliant (+6m to +10m)
+    return "SEVERE"             # Non-compliant (>10m late)
+
+def is_east_sussex_working(bus):
+    coords = bus.get("coordinates")
+    if not coords:
+        return False
+    lon, lat = coords[0], coords[1]
+
+    # Exclude West Sussex / Surrey fringe beyond East Grinstead / Ashdown Forest
+    if lon < -0.05 and lat > 51.08:
+        return False
+    # Exclude Brighton & Hove urban core west of Telscombe Cliffs
+    if lon < -0.03 and lat < 50.85:
+        return False
+
+    # Check ATCO prefixes if present in stop/journey metadata
+    next_stop = str(bus.get("next_stop") or "")
+    if next_stop.startswith("140"):
+        return True
+
+    op_name = (bus.get("operator") or {}).get("name") or ""
+    if any(op.lower() in op_name.lower() for op in ESCC_OPERATORS):
+        return True
+
+    return True
+
+def poll_once(conn):
+    url = (
+        f"https://bustimes.org/vehicles.json?"
+        f"ymax={ESCC_BBOX['ymax']}&ymin={ESCC_BBOX['ymin']}"
+        f"&xmax={ESCC_BBOX['xmax']}&xmin={ESCC_BBOX['xmin']}"
+    )
+    req = urllib.request.Request(url, headers={"User-Agent": "ESCC-Independent-KPI-Monitor/1.0"})
+    raw = urllib.request.urlopen(req, timeout=20).read()
+    vehicles = json.loads(raw)
+
+    now_utc = datetime.now(timezone.utc)
+    date_str = now_utc.strftime("%Y-%m-%d")
+    hour_int = now_utc.hour
+
+    c = conn.cursor()
+    inserted = 0
+
+    for bus in vehicles:
+        if not is_east_sussex_working(bus):
+            continue
+
+        coords = bus["coordinates"]
+        service = bus.get("service") or {}
+        vehicle = bus.get("vehicle") or {}
+        operator = bus.get("operator") or {}
+
+        recorded_at = str(bus.get("recorded_at") or bus.get("last_seen") or now_utc.isoformat())
+        delay_secs = bus.get("delay")
+        status = classify_doc14(delay_secs)
+
+        try:
+            c.execute("""
+                INSERT OR IGNORE INTO vehicle_pings (
+                    captured_date, captured_hour, recorded_at, operator_name,
+                    line_name, destination, fleet_no, reg, block_ref, journey_ref,
+                    lat, lon, delay_secs, doc14_status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                date_str,
+                hour_int,
+                recorded_at,
+                operator.get("name") or "Unknown",
+                str(service.get("line_name") or "?"),
+                bus.get("destination") or "Not in service",
+                str(vehicle.get("name") or "Unknown"),
+                str(vehicle.get("reg") or ""),
+                str(bus.get("block") or bus.get("block_ref") or ""),
+                str(bus.get("journey_ref") or bus.get("trip_id") or ""),
+                round(coords[1], 6),
+                round(coords[0], 6),
+                delay_secs,
+                status,
+            ))
+            if c.rowcount > 0:
+                inserted += 1
+        except sqlite3.Error:
+            pass
+
+    conn.commit()
+    return inserted
+
+def export_kpi_csv(conn):
+    c = conn.cursor()
+    c.execute("""
+        SELECT
+            captured_date,
+            operator_name,
+            line_name,
+            COUNT(*) AS total_scheduled_pings,
+            SUM(CASE WHEN doc14_status = 'COMPLIANT' THEN 1 ELSE 0 END) AS compliant_pings,
+            SUM(CASE WHEN doc14_status = 'EARLY' THEN 1 ELSE 0 END) AS early_pings,
+            SUM(CASE WHEN doc14_status = 'LATE' THEN 1 ELSE 0 END) AS late_pings,
+            SUM(CASE WHEN doc14_status = 'SEVERE' THEN 1 ELSE 0 END) AS severe_pings,
+            ROUND(
+                100.0 * SUM(CASE WHEN doc14_status = 'COMPLIANT' THEN 1 ELSE 0 END) / COUNT(*),
+                2
+            ) AS doc14_compliance_pct,
+            ROUND(AVG(delay_secs) / 60.0, 2) AS avg_delay_mins
+        FROM vehicle_pings
+        WHERE doc14_status != 'UNSCHEDULED'
+        GROUP BY captured_date, operator_name, line_name
+        ORDER BY captured_date DESC, total_scheduled_pings DESC
+    """)
+    rows = c.fetchall()
+    headers = [
+        "Date", "Operator", "Route", "Tracked_Pings",
+        "Compliant_Pings", "Early_Pings", "Late_6_to_10m",
+        "Severe_Over_10m", "Doc14_Compliance_Pct", "Avg_Delay_Mins"
+    ]
+    with open(CSV_SUMMARY_PATH, "w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(headers)
+        writer.writerows(rows)
+
+if __name__ == "__main__":
+    conn = init_db()
+    print("Starting East Sussex LTA KPI Collector (polling every 60s)...")
+    while True:
+        try:
+            new_rows = poll_once(conn)
+            export_kpi_csv(conn)
+            print(f"[{datetime.now().strftime('%H:%M:%S')}] Logged {new_rows} new pings -> {CSV_SUMMARY_PATH}")
+        except Exception as e:
+            print(f"[{datetime.now().strftime('%H:%M:%S')}] Poll warning: {e}")
+        time.sleep(60)
